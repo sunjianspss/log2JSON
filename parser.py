@@ -127,6 +127,89 @@ def _maybe_parse_message_json(value: str) -> Any:
     return value
 
 
+def _maybe_parse_bracket_keyed_value(value: str) -> Any:
+    """Parse strings like "[Type: {...}]" into structured objects.
+
+    If value is a string enclosed in square brackets and contains a colon (or full-width
+    colon) separating a key token and a JSON-looking payload, convert to a dict of the form
+    {Type: parsed_payload}. If payload isn't valid JSON, keep it as a string. If the string
+    does not match the pattern, return the original value unchanged.
+    """
+    if not isinstance(value, str):
+        return value
+    s = value.strip()
+    if not (len(s) >= 2 and s[0] == "[" and s[-1] == "]"):
+        return value
+    inner = s[1:-1].strip()
+    if not inner:
+        return value
+    sep_idx = -1
+    for i, ch in enumerate(inner):
+        if ch in (":", "："):
+            sep_idx = i
+            break
+    if sep_idx == -1:
+        return value
+    left = inner[:sep_idx].strip()
+    right = inner[sep_idx + 1 :].strip()
+    if not left:
+        return value
+    parsed_right: Any
+    if _looks_like_json(right):
+        try:
+            parsed_right = json.loads(right)
+        except Exception:
+            parsed_right = right
+    else:
+        parsed_right = right
+    return {left: parsed_right}
+
+
+def _maybe_parse_colon_labeled_json(value: str) -> Any:
+    """If a string contains a JSON payload and is immediately preceded by a 'Label:' pattern,
+    convert it into {Label: <parsed_json>}.
+
+    Supports ASCII ':' and full-width '：'. The label token is the contiguous sequence of
+    letters/digits/underscore/CJK characters immediately before the separator.
+    """
+    if not isinstance(value, str):
+        return value
+    s = value.strip()
+    extracted = _extract_json_with_span(s)
+    if extracted is None:
+        return value
+    obj, start, _end = extracted
+    # Find the nearest separator before the JSON start
+    pre = s[:start]
+    if not pre:
+        return value
+    # find last occurrence of ':' or '：'
+    pos_ascii = pre.rfind(":")
+    pos_full = pre.rfind("：")
+    sep_pos = max(pos_ascii, pos_full)
+    if sep_pos == -1:
+        return value
+    # Walk left to get a token label
+    j = sep_pos - 1
+    # Skip whitespace
+    while j >= 0 and pre[j].isspace():
+        j -= 1
+    if j < 0:
+        return value
+    # Collect label characters (alnum, underscore, CJK)
+    def _is_label_char(ch: str) -> bool:
+        return ch.isalnum() or ch == "_" or ("\u4e00" <= ch <= "\u9fff")
+
+    i = j
+    while i >= 0 and _is_label_char(pre[i]):
+        i -= 1
+    label = pre[i + 1 : j + 1].strip()
+    if not label:
+        return value
+    # Build result
+    return {label: obj}
+
+
 def _is_timestamp_field(name: str) -> bool:
     lowered = name.lower()
     if lowered in TIMESTAMP_FIELD_CANDIDATES:
@@ -252,6 +335,148 @@ def _is_valid_key(name: str) -> bool:
     return any(c.isalpha() for c in name)
 
 
+def _normalize_key(name: str) -> str:
+    """Normalize raw key tokens by stripping leading marker characters.
+
+    Designed to handle prefixes like '$$key' or '@@key' by removing leading
+    '$' and '@'.
+    """
+    return name.lstrip("$").lstrip("@").strip()
+
+
+def _extract_key_values_with_prefix(line: str, prefix: str = "$$") -> Tuple[Dict[str, str], str]:
+    """Parse lines composed of repeated prefix-delimited key/value segments.
+
+    Example: "$$k1=v1 $$k2=v2 with spaces $$k3=[x]"
+
+    Within each segment, only the FIRST occurrence of one of the separators
+    ':', '=', '：' is treated as the key/value delimiter. The value then spans
+    to the next segment prefix or the end of the line (after trimming ends).
+    """
+    result: Dict[str, str] = {}
+    leftovers: List[str] = []
+
+    parts = line.split(prefix)
+    for part in parts:
+        s = part.strip()
+        if not s:
+            continue
+        # find first separator
+        sep_idx = -1
+        for i, ch in enumerate(s):
+            if ch in (":", "=", "："):
+                sep_idx = i
+                break
+        if sep_idx == -1:
+            leftovers.append(s)
+            continue
+
+        raw_key = s[:sep_idx].strip()
+        key = _normalize_key(raw_key)
+        val = s[sep_idx + 1 :].strip()
+
+        if not _is_valid_key(key):
+            leftovers.append(s)
+            continue
+
+        result[key] = val
+
+    leftover_str = " ".join(x for x in leftovers if x)
+    return result, leftover_str
+
+
+def _extract_key_values_with_scanned_prefixes(line: str, prefixes: List[str]) -> Tuple[Dict[str, str], str]:
+    """Boundary-aware extraction for lines that may use multiple prefixes like '@@' or '$'.
+
+    Detection is conservative to avoid splitting inside values (e.g., SQL '@@IDENTITY').
+    A prefix occurrence qualifies as a segment start only if:
+      - it's at the beginning of the line or preceded by whitespace, and
+      - immediately followed by a valid key (first char alpha or underscore), and
+      - that key is immediately followed by a key/value separator (':', '=', '：') without
+        intervening whitespace.
+
+    Values then span until the next qualified segment or line end.
+    """
+    if not prefixes:
+        return {}, ""
+
+    # Prefer longer prefixes first (e.g., '$$' before '$') when matching
+    prefixes_sorted = sorted(prefixes, key=len, reverse=True)
+
+    n = len(line)
+    starts: List[Tuple[int, str]] = []
+    i = 0
+    while i < n:
+        matched = False
+        for p in prefixes_sorted:
+            plen = len(p)
+            if i + plen > n:
+                continue
+            if not line.startswith(p, i):
+                continue
+            # Boundary: start of line or whitespace before
+            if not (i == 0 or line[i - 1].isspace()):
+                continue
+            j = i + plen
+            # Read key token
+            if j >= n:
+                continue
+            # First char must be alpha or underscore (valid key start)
+            first = line[j]
+            if not (first.isalpha() or first == "_"):
+                continue
+            k = j + 1
+            while k < n and _is_key_char(line[k]):
+                k += 1
+            # Immediate separator required to avoid false positives (no spaces)
+            if k < n and line[k] in (":", "=", "："):
+                starts.append((i, p))
+                i = i + plen  # advance past prefix to avoid re-matching at same place
+                matched = True
+                break
+        if not matched:
+            i += 1
+
+    if not starts:
+        return {}, ""
+
+    # Build segments between starts
+    result: Dict[str, str] = {}
+    leftovers: List[str] = []
+
+    # Any leading text before the first segment is leftover
+    if starts[0][0] > 0:
+        lead = line[: starts[0][0]].strip()
+        if lead:
+            leftovers.append(lead)
+
+    for idx, (pos, pfx) in enumerate(starts):
+        seg_start = pos + len(pfx)
+        seg_end = starts[idx + 1][0] if idx + 1 < len(starts) else n
+        s = line[seg_start:seg_end].strip()
+        if not s:
+            continue
+        # Find first separator
+        sep_idx = -1
+        for m, ch in enumerate(s):
+            if ch in (":", "=", "："):
+                sep_idx = m
+                break
+        if sep_idx == -1:
+            leftovers.append(s)
+            continue
+        raw_key = s[:sep_idx].strip()
+        key = _normalize_key(raw_key)
+        val = s[sep_idx + 1 :].strip()
+        if not _is_valid_key(key):
+            leftovers.append(s)
+            continue
+        result[key] = val
+
+    leftover_str = " ".join(x for x in leftovers if x)
+    return result, leftover_str
+
+
 def _parse_bracket_segment(content: str) -> Tuple[Dict[str, str], str]:
     # Parse inside [...] treating first separator as key/value delimiter
     s = content.strip()
@@ -265,7 +490,7 @@ def _parse_bracket_segment(content: str) -> Tuple[Dict[str, str], str]:
             break
     if sep_idx == -1:
         return {}, s
-    key = s[:sep_idx].strip()
+    key = _normalize_key(s[:sep_idx].strip())
     val = s[sep_idx + 1 :].strip()
     if not _is_valid_key(key):
         return {}, s
@@ -273,6 +498,16 @@ def _parse_bracket_segment(content: str) -> Tuple[Dict[str, str], str]:
 
 
 def _extract_key_values(line: str) -> Tuple[Dict[str, str], str]:
+    # Detect and parse prefix-segmented styles first: '$$', '@@', '$'
+    # Try boundary-aware multi-prefix scanner; if it yields nothing but we have '$$'
+    # keep backward-compat with the simpler splitter for '$$'.
+    if ("$$" in line) or ("@@" in line) or ("$" in line):
+        scanned_pairs, scanned_left = _extract_key_values_with_scanned_prefixes(line, prefixes=["$$", "@@", "$"])
+        if scanned_pairs:
+            return scanned_pairs, scanned_left
+        if "$$" in line:
+            return _extract_key_values_with_prefix(line, prefix="$$")
+
     i = 0
     n = len(line)
     result: Dict[str, str] = {}
@@ -387,7 +622,20 @@ def parse_line(line: str) -> ParseResult:
         else:
             data[key] = raw_val
 
-    # Second pass: timestamps and numeric coercion
+    # Second pass (A): normalize bracket-keyed values like "[Type: {...}]"
+    for key, value in list(data.items()):
+        if isinstance(value, str):
+            converted = _maybe_parse_bracket_keyed_value(value)
+            if converted is not value:
+                data[key] = converted
+    # Second pass (A2): normalize colon-labeled JSON like "HttpResponse:{...}"
+    for key, value in list(data.items()):
+        if isinstance(value, str):
+            converted = _maybe_parse_colon_labeled_json(value)
+            if converted is not value:
+                data[key] = converted
+
+    # Second pass (B): timestamps and numeric coercion
     for key, value in list(data.items()):
         # Skip if this is message and already parsed as object/array
         if key.lower() in {"message", "msg"}:
