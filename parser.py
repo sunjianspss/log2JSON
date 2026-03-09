@@ -382,7 +382,13 @@ def _extract_key_values_with_prefix(line: str, prefix: str = "$$") -> Tuple[Dict
         result[key] = val
 
     leftover_str = " ".join(x for x in leftovers if x)
-    return result, leftover_str
+    if result:
+        return result, leftover_str
+    leftover_str = " ".join(x.strip() for x in leftovers if x.strip())
+    if leftover_str:
+        return result, leftover_str
+    stripped = line.strip()
+    return result, stripped if stripped else ""
 
 
 def _extract_key_values_with_scanned_prefixes(line: str, prefixes: List[str]) -> Tuple[Dict[str, str], str]:
@@ -479,9 +485,10 @@ def _extract_key_values_with_scanned_prefixes(line: str, prefixes: List[str]) ->
 
 def _parse_bracket_segment(content: str) -> Tuple[Dict[str, str], str]:
     # Parse inside [...] treating first separator as key/value delimiter
+    placeholder = f"[{content}]"
     s = content.strip()
     if not s:
-        return {}, ""
+        return {}, placeholder
     # Find first separator
     sep_idx = -1
     for idx, ch in enumerate(s):
@@ -489,11 +496,11 @@ def _parse_bracket_segment(content: str) -> Tuple[Dict[str, str], str]:
             sep_idx = idx
             break
     if sep_idx == -1:
-        return {}, s
+        return {}, placeholder
     key = _normalize_key(s[:sep_idx].strip())
     val = s[sep_idx + 1 :].strip()
     if not _is_valid_key(key):
-        return {}, s
+        return {}, placeholder
     return {key: val}, ""
 
 
@@ -579,7 +586,7 @@ def _extract_key_values(line: str) -> Tuple[Dict[str, str], str]:
         result[key] = value
 
     leftover_str = " ".join(x for x in leftovers if x)
-    return result, leftover_str.strip()
+    return result, leftover_str
 
 
 def _extract_json_with_span(s: str) -> Optional[Tuple[Any, int, int]]:
@@ -610,7 +617,8 @@ def parse_line(line: str) -> ParseResult:
     - Convert timestamp-like fields to ISO8601 in UTC.
     - If nothing is parsed or extra text remains, store it in 'unparsed'.
     """
-    raw_pairs, leftovers = _extract_key_values(line.rstrip("\n"))
+    stripped_line = line.rstrip("\n")
+    raw_pairs, leftovers = _extract_key_values(stripped_line)
 
     data: Dict[str, Any] = {}
 
@@ -680,9 +688,11 @@ def parse_line(line: str) -> ParseResult:
     unparsed: Optional[str] = None
     if leftovers:
         unparsed = leftovers
-    if not raw_pairs and not unparsed:
-        # Nothing parsed
-        unparsed = line.strip()
+    if not raw_pairs:
+        if unparsed:
+            pass
+        else:
+            unparsed = stripped_line
 
     return ParseResult(data=data, unparsed=unparsed or None)
 
